@@ -1,0 +1,280 @@
+/* USER CODE BEGIN Header */
+/**
+  ******************************************************************************
+  * @file           : main.c
+  * @brief          : STM32 + ESP-01 LED 제어 웹서버 (개선 버전)
+  * @hardware       : UART2 (PA2=TX, PA3=RX), LED (PB1)
+  ******************************************************************************
+  */
+/* USER CODE END Header */
+
+#include "main.h"
+#include "usart.h"
+#include "gpio.h"
+
+/* USER CODE BEGIN Includes */
+#include "string.h"
+#include "stdio.h"
+/* USER CODE END Includes */
+
+/* Private variables ---------------------------------------------------------*/
+
+/* USER CODE BEGIN PV */
+#define RX_BUFFER_SIZE 1024
+#define MAX_RETRY 5
+
+uint8_t rxBuffer[RX_BUFFER_SIZE];
+uint8_t led_state = 0;  // 0=OFF, 1=ON
+
+// HTML 템플릿
+const char html_header[] = 
+    "<!DOCTYPE html><html>\n<head>\n"
+    "<title>STM32 - ESP8266</title>\n"
+    "<link href=\"data:image/x-icon;base64,A\" rel=\"icon\" type=\"image/x-icon\">"
+    "<style>\n"
+    "html {display: inline-block; margin: 0px auto; text-align: center;}\n"
+    "body{margin-top: 50px;}\n"
+    ".button {display: block; width: 70px; background-color: #008000;\n"
+    "border: none; color: white; padding: 14px 28px; text-decoration: none;\n"
+    "font-size: 24px; margin: 0px auto 36px; border-radius: 5px;}\n"
+    ".button-on {background-color: #008000;}\n"
+    ".button-on:active {background-color: #008000;}\n"
+    ".button-off {background-color: #808080;}\n"
+    ".button-off:active {background-color: #808080;}\n"
+    "p {font-size: 14px; color: #808080; margin-bottom: 20px;}\n"
+    "</style>\n</head>\n<body>\n<h1>STM32 - ESP8266</h1>";
+
+const char html_led_on[] = 
+    "<p>Light is currently on</p>"
+    "<a class=\"button button-off\" href=\"/lightoff\">OFF</a>";
+
+const char html_led_off[] = 
+    "<p>Light is currently off</p>"
+    "<a class=\"button button-on\" href=\"/lighton\">ON</a>";
+
+const char html_footer[] = "</body></html>";
+/* USER CODE END PV */
+
+/* Private function prototypes -----------------------------------------------*/
+void SystemClock_Config(void);
+
+/* USER CODE BEGIN PFP */
+int ESP_SendCommand(const char* cmd, const char* expected, uint32_t timeout);
+void ESP_ClearBuffer(void);
+int ESP_ExtractChannel(const char* buffer);
+void ESP_SendHTML(int channel);
+int ESP_Initialize(void);
+/* USER CODE END PFP */
+
+int main(void)
+{
+    HAL_Init();
+    SystemClock_Config();
+    MX_GPIO_Init();
+    MX_USART2_UART_Init();
+
+    /* USER CODE BEGIN 2 */
+    HAL_Delay(1000);
+    
+    // ESP-01 초기화
+    if (!ESP_Initialize()) {
+        // 초기화 실패 시 LED 빠른 깜빡임
+        while(1) {
+            HAL_GPIO_TogglePin(GPIOB, GPIO_PIN_1);
+            HAL_Delay(200);
+        }
+    }
+    
+    // 초기화 성공 - LED 3번 깜빡임
+    for(int i = 0; i < 3; i++) {
+        HAL_GPIO_WritePin(GPIOB, GPIO_PIN_1, GPIO_PIN_SET);
+        HAL_Delay(100);
+        HAL_GPIO_WritePin(GPIOB, GPIO_PIN_1, GPIO_PIN_RESET);
+        HAL_Delay(100);
+    }
+    /* USER CODE END 2 */
+
+    /* Infinite loop */
+    /* USER CODE BEGIN WHILE */
+    while (1)
+    {
+        ESP_ClearBuffer();
+        HAL_StatusTypeDef status = HAL_UART_Receive(&huart2, rxBuffer, RX_BUFFER_SIZE-1, 2000);
+        
+        if (status == HAL_OK && rxBuffer[0] != 0) {
+            rxBuffer[RX_BUFFER_SIZE-1] = '\0';  // Null terminator
+            
+            // 채널 추출
+            int channel = ESP_ExtractChannel((char*)rxBuffer);
+            
+            if (channel >= 0 && channel <= 7) {
+                // LED ON 요청
+                if (strstr((char*)rxBuffer, "GET /lighton")) {
+                    HAL_GPIO_WritePin(GPIOB, GPIO_PIN_1, GPIO_PIN_SET);
+                    led_state = 1;
+                    ESP_SendHTML(channel);
+                }
+                // LED OFF 요청
+                else if (strstr((char*)rxBuffer, "GET /lightoff")) {
+                    HAL_GPIO_WritePin(GPIOB, GPIO_PIN_1, GPIO_PIN_RESET);
+                    led_state = 0;
+                    ESP_SendHTML(channel);
+                }
+                // 메인 페이지 요청 (GET / HTTP)
+                else if (strstr((char*)rxBuffer, "GET / HTTP")) {
+                    ESP_SendHTML(channel);
+                }
+            }
+        }
+        
+        HAL_Delay(10);
+    }
+    /* USER CODE END WHILE */
+}
+
+/* USER CODE BEGIN 4 */
+
+/**
+ * @brief ESP-01 초기화
+ */
+int ESP_Initialize(void)
+{
+    // 1. 리셋
+    ESP_SendCommand("AT+RST\r\n", "ready", 3000);
+    HAL_Delay(1000);
+    
+    // 2. AP 모드 설정 (재시도)
+    if (!ESP_SendCommand("AT+CWMODE_CUR=2\r\n", "OK", 2000)) {
+        return 0;
+    }
+    HAL_Delay(500);
+    
+    // 3. AP 설정 (SSID: STM32, Password: 12345678)
+    if (!ESP_SendCommand("AT+CWSAP_CUR=\"STM32\",\"12345678\",1,3,4,0\r\n", "OK", 2000)) {
+        return 0;
+    }
+    HAL_Delay(500);
+    
+    // 4. IP 주소 설정
+    if (!ESP_SendCommand("AT+CIPAP_CUR=\"192.168.51.1\"\r\n", "OK", 2000)) {
+        return 0;
+    }
+    HAL_Delay(500);
+    
+    // 5. 다중 연결 모드
+    if (!ESP_SendCommand("AT+CIPMUX=1\r\n", "OK", 2000)) {
+        return 0;
+    }
+    HAL_Delay(500);
+    
+    // 6. 서버 시작 (포트 80)
+    if (!ESP_SendCommand("AT+CIPSERVER=1,80\r\n", "OK", 2000)) {
+        return 0;
+    }
+    HAL_Delay(500);
+    
+    return 1;  // 성공
+}
+
+/**
+ * @brief AT 명령 전송 및 응답 확인
+ */
+int ESP_SendCommand(const char* cmd, const char* expected, uint32_t timeout)
+{
+    int retry = 0;
+    
+    while (retry < MAX_RETRY) {
+        ESP_ClearBuffer();
+        
+        // 명령 전송
+        HAL_UART_Transmit(&huart2, (uint8_t*)cmd, strlen(cmd), 1000);
+        
+        // 응답 수신
+        HAL_UART_Receive(&huart2, rxBuffer, RX_BUFFER_SIZE-1, timeout);
+        rxBuffer[RX_BUFFER_SIZE-1] = '\0';
+        
+        // 예상 응답 확인
+        if (strstr((char*)rxBuffer, expected)) {
+            return 1;  // 성공
+        }
+        
+        retry++;
+        HAL_Delay(500);
+    }
+    
+    return 0;  // 실패
+}
+
+/**
+ * @brief 버퍼 클리어
+ */
+void ESP_ClearBuffer(void)
+{
+    memset(rxBuffer, 0, RX_BUFFER_SIZE);
+}
+
+/**
+ * @brief +IPD에서 채널 번호 추출
+ */
+int ESP_ExtractChannel(const char* buffer)
+{
+    char* ipd = strstr(buffer, "+IPD,");
+    if (ipd) {
+        char ch = ipd[5];  // "+IPD," 다음 문자
+        if (ch >= '0' && ch <= '7') {
+            return ch - '0';
+        }
+    }
+    return -1;  // 채널 없음
+}
+
+/**
+ * @brief HTML 응답 전송
+ */
+void ESP_SendHTML(int channel)
+{
+    char cmd[64];
+    int total_len = 0;
+    
+    // HTML 길이 계산
+    total_len = strlen(html_header) + strlen(html_footer);
+    if (led_state == 1) {
+        total_len += strlen(html_led_on);
+    } else {
+        total_len += strlen(html_led_off);
+    }
+    
+    // CIPSEND 명령
+    sprintf(cmd, "AT+CIPSEND=%d,%d\r\n", channel, total_len);
+    ESP_ClearBuffer();
+    HAL_UART_Transmit(&huart2, (uint8_t*)cmd, strlen(cmd), 1000);
+    HAL_UART_Receive(&huart2, rxBuffer, RX_BUFFER_SIZE-1, 1000);
+    
+    // ">" 프롬프트 확인
+    if (strstr((char*)rxBuffer, ">")) {
+        // HTML 전송 (3개 부분)
+        HAL_UART_Transmit(&huart2, (uint8_t*)html_header, strlen(html_header), 2000);
+        HAL_Delay(50);
+        
+        if (led_state == 1) {
+            HAL_UART_Transmit(&huart2, (uint8_t*)html_led_on, strlen(html_led_on), 2000);
+        } else {
+            HAL_UART_Transmit(&huart2, (uint8_t*)html_led_off, strlen(html_led_off), 2000);
+        }
+        HAL_Delay(50);
+        
+        HAL_UART_Transmit(&huart2, (uint8_t*)html_footer, strlen(html_footer), 2000);
+        HAL_Delay(100);
+        
+        // SEND OK 대기
+        ESP_ClearBuffer();
+        HAL_UART_Receive(&huart2, rxBuffer, RX_BUFFER_SIZE-1, 1000);
+    }
+    
+    // 연결 종료
+    HAL_Delay(200);
+    sprintf(cmd, "AT+CIPCLOSE=%d\r\n", channel);
+    ESP_ClearBuffer();
+    HAL_UART_Transmit(&huart2, (uint8_t*)cmd, strlen(cmd), 1000);
+    HAL_UART_Receive(&huart2, rxBuffer, RX_BUFFER_SIZE-1, 500);
+}
